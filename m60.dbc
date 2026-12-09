@@ -1,0 +1,49 @@
+VERSION "M60-1 Mercedes M256 electric auxiliary compressor - reverse engineered 2026-12"
+
+NS_ :
+	BA_
+	BA_DEF_
+	BA_DEF_DEF_
+	CM_
+	BO_TX_BU_
+	BU_SG_REL_
+	BU_EV_REL_
+	BU_BO_REL_
+	SG_MUL_VAL_
+
+BS_:
+
+BU_: ME Compressor
+
+BO_ 109 CMD_6D: 8 ME
+ SG_ Payload0 : 0|8@1+ (1,0) [0|255] "" Compressor
+ SG_ Payload1 : 8|8@1+ (1,0) [0|255] "" Compressor
+ SG_ Payload2 : 16|8@1+ (1,0) [0|255] "" Compressor
+ SG_ Payload3 : 24|8@1+ (1,0) [0|255] "" Compressor
+ SG_ Payload4 : 32|8@1+ (1,0) [0|255] "" Compressor
+ SG_ Payload5 : 40|8@1+ (1,0) [0|255] "" Compressor
+ SG_ Counter : 48|4@1+ (1,0) [0|14] "" Compressor
+ SG_ CmdHighNibble : 52|4@1+ (1,0) [0|15] "" Compressor
+ SG_ Checksum : 56|8@1+ (1,0) [0|255] "" Compressor
+
+BO_ 107 STATUS_FAST_6B: 8 Compressor
+ SG_ CommandMissing : 6|1@1+ (1,0) [0|1] "" ME
+ SG_ NoCmdSincePowerup : 14|1@1+ (1,0) [0|1] "" ME
+ SG_ SpeedRaw : 24|8@1+ (1,0) [0|255] "" ME
+ SG_ CurrentRaw : 40|8@1+ (1,0) [0|255] "" ME
+
+BO_ 379 STATUS_IDENT_17B: 8 Compressor
+ SG_ IdentText : 0|8@1+ (1,0) [0|255] "" ME
+ SG_ IdentCounter : 8|5@1+ (1,0) [0|31] "" ME
+ SG_ State : 16|8@1+ (1,0) [0|255] "" ME
+ SG_ Volts48 : 24|8@1+ (0.25,0) [0|63.75] "V" ME
+
+CM_ BO_ 109 "Command, ME->compressor, 10 ms. ONLY id the unit reacts to. Byte7 = CRC-8 poly 0x1D init 0x05 over bytes 0-6. Byte6 low nibble = rolling counter 0..14.";
+CM_ SG_ 109 Counter "Rolls 0..14 then wraps. 0xF unverified.";
+CM_ SG_ 109 Checksum "CRC-8 poly 0x1D init 0x05 over bytes 0..6. See m60.py.";
+CM_ BO_ 107 "Fast status from compressor, 10 ms.";
+CM_ SG_ 107 SpeedRaw "Actual speed (climbs during spin). Scale unknown.";
+CM_ SG_ 107 CurrentRaw "Current or torque (00->03 during spin). Scale unknown.";
+CM_ BO_ 379 "Ident/status from compressor, 100 ms.";
+CM_ SG_ 379 State "0x40=12V-only/not-armed, 0x44/45=48V ready, 0x43=cmd accepted, 0x3F=running.";
+CM_ SG_ 379 Volts48 "48V rail, 0.25 V/bit. 0xC8 = 50.0 V.";

@@ -1,0 +1,233 @@
+# =============================================================================
+# Mercedes M256 Electric Auxiliary Compressor (M60/1) — Standalone CAN Control
+# Reverse-engineering handoff / config file
+#
+# Project : OM606 electric supercharger, standalone eBooster control
+# Purpose : Everything learned on the bench so another tool/agent can continue.
+# Status  : Command frame CRACKED and confirmed. Standalone ARMING unsolved.
+# Updated : 2026-12-08
+#
+# HOW TO USE THIS FILE
+#   This is a self-contained knowledge handoff. A fresh agent should be able to
+#   read only this file and understand the device, the confirmed command, what
+#   is still unknown, and the exact next step. All byte values are hex.
+#   The crown jewel is `command_frame` (a confirmed, working spin command).
+#   The open problem is `arming_gate`.
+# =============================================================================
+
+device:
+  name: Mercedes M256 electric auxiliary compressor
+  mb_designation: M60/1
+  supplier_unit: BorgWarner eBooster
+  part_number: A 256 090 27 00          # seen in ident text as "A2560902700"
+  hw_id_text: HW0JSW982152              # streamed on 0x17B byte0 by counter
+  source_vehicle: 213-chassis (W213) with M256 engine, data status 213_20240424
+  notes: >
+    OEM 48V electric centrifugal compressor. On the car it sits on a private
+    CAN bus wired directly between the engine control unit (ME, N3/10) and the
+    compressor. It is NOT on the diagnostic/OBD bus.
+
+bus:
+  protocol: CAN 2.0A (classic), 11-bit identifiers
+  bitrate_kbps: 500
+  byte_order: big-endian / MSB-first where multi-byte
+  termination_ohms: 120                 # standard; see hardware.termination note
+  nodes_on_car: [engine_control_unit_ME_N3_10, compressor_M60_1]
+
+# -----------------------------------------------------------------------------
+# Physical connections (from Mercedes dynamic wiring diagram, M256 / W213)
+# -----------------------------------------------------------------------------
+pinout:
+  signal_plug:                          # connector 1, 4-pin, all 0.35 mm^2
+    1: {wire: RD/YE, function: "switched +12V supply / wake, from ME pin 47", note: "ME decides when unit is awake; ~50 mA logic draw"}
+    2: {wire: BU/YE, function: "CAN low (CAN-I_L), ME pin 53"}
+    3: {wire: BU/BN, function: "CAN high (CAN-I_H), ME pin 54"}
+    4: {wire: BN/YE, function: "ground, ME pin 48"}
+  power_plug:                           # connector 2, 2-pin, 16 mm^2
+    1: {function: "48V +", path: "via 48V fuse box F153/2, fuse F4 = 125 A"}
+    2: {function: "48V -", path: "to ground point W11/3 via splice Z105/4z1"}
+  caveat: >
+    Go by PIN NUMBER, not wire colour. The bench pigtail colours differed from
+    the car harness (bench logged pin4 as WH/BK and 48V- as 4 mm^2 brown). Pin
+    numbers and functions are authoritative.
+
+# -----------------------------------------------------------------------------
+# Bench hardware that produced the findings below
+# -----------------------------------------------------------------------------
+bench_setup:
+  controller: Teensy 4.1 on Copperhill triple-CAN board
+  can_channel: CAN3 (the CAN-FD port), Teensy pins RX=30 TX=31, driven in CLASSIC mode
+  termination: >
+    The Copperhill board ships with NO terminators (~31 kohm across H-L). A 120
+    ohm resistor was added across CAN3 H/L for the bench. REMOVE IT before going
+    on the car: the car bus is already terminated and the compressor has no
+    internal terminator of its own (measures ~27.4 kohm H-L).
+  power:
+    rail_12v: feeds signal-plug pin 1 (wake). Teensy itself powered from USB only.
+    rail_48v: bench supply ~50 V, CURRENT LIMIT 2.5 A (keep it there).
+    ground: single common ground between supply, compressor and Teensy.
+  firmware_note: >
+    A Teensy sketch (m60_probe.ino) implements the discovery commands and a
+    valid-command generator. A separate listen-only logger (m60_logger.ino)
+    writes CSV to SD for the car capture. Not required to understand the
+    protocol below, but available if you want the exact bench tooling.
+
+# -----------------------------------------------------------------------------
+# CAN message catalogue
+# -----------------------------------------------------------------------------
+messages:
+
+  0x6D:
+    name: COMMAND
+    direction: ME -> compressor
+    dlc: 8
+    period_ms: 10
+    summary: >
+      The ONLY id the compressor reacts to. See command_frame below for the
+      full confirmed definition. Content fields (enable / speed target) are not
+      yet mapped; a test pattern of 0x11 in the payload produced a spin.
+
+  0x6B:
+    name: STATUS_FAST
+    direction: compressor -> bus
+    dlc: 8
+    period_ms: 10
+    signals:
+      byte0_bit6: "command missing (live): sets ~120 ms after commands stop"
+      byte1_bit6: "no command since power-up (latches, clears once commanded)"
+      byte3: "ACTUAL SPEED (observed climbing during the confirmed spin). Scale unknown."
+      byte5: "current or torque (rose 00 -> 03 during the spin). Scale unknown."
+    notes: "bytes 2,4,6,7 read 00 at idle."
+
+  0x17B:
+    name: STATUS_IDENT
+    direction: compressor -> bus
+    dlc: 8
+    period_ms: 100
+    signals:
+      byte0: "ID text, one chunk per counter value (HW id, part number, etc.)"
+      byte1: "rolling counter 00..1F"
+      byte2: "STATE byte — governs whether commands are accepted (see arming_gate)"
+      byte3: "48V rail voltage, scale = value * 0.25 V  (0xC8 = 50.0 V)"
+    notes: "bytes 4-7 read 00 at idle."
+
+  0x7E6_req_0x7EE_resp:
+    name: DIAGNOSTICS
+    protocol: KWP2000-style over ISO-TP
+    note: >
+      Session control works, but reads/routines sit behind 0x27 seed/key
+      security access (NRC 0x33). DELIBERATELY NOT pursued on the bench — the
+      factory tester (Xentry) performs activation on the car. Do not attempt
+      seed/key cracking.
+
+# -----------------------------------------------------------------------------
+# THE CONFIRMED COMMAND  (made the compressor physically spin, 2026-12-07)
+# -----------------------------------------------------------------------------
+command_frame:
+  id: 0x6D
+  dlc: 8
+  period_ms: 10
+  layout:
+    bytes_0_5: "payload / request data. Spin was produced with 0x11 in each. Which byte is enable and which is speed target: NOT yet mapped."
+    byte_6: "high nibble = payload (was 0x1 during the spin, meaning unconfirmed); low nibble = rolling counter"
+    byte_7: "CRC-8 checksum over bytes 0..6 (see checksum)"
+  counter:
+    location: byte 6, low nibble
+    sequence: "0,1,2,...,14 then back to 0  (0x0..0xE). Whether 0xF is valid is UNKNOWN; bench never sent it."
+  checksum:
+    algorithm: CRC-8
+    width_bits: 8
+    poly: 0x1D
+    init: 0x05
+    reflect_in: false
+    reflect_out: false
+    xor_out: 0x00
+    covers: "bytes 0 through 6 (7 bytes)"
+    stored_in: byte 7
+    note: "init 0x05 was the ONLY start value (of 0x00..0xFF) the unit accepted."
+    reference_impl_python: |
+      def m60_crc(d7):            # d7 = list of the 7 bytes 0..6
+          tab = []
+          for i in range(256):
+              c = i
+              for _ in range(8):
+                  c = ((c << 1) ^ 0x1D) & 0xFF if c & 0x80 else (c << 1) & 0xFF
+              tab.append(c)
+          c = 0x05
+          for b in d7:
+              c = tab[c ^ b]
+          return c               # -> value for byte 7
+    worked_examples:            # verify your implementation against these
+      - {bytes_0_6: "11 11 11 11 11 11 10", crc_byte7: "1C"}   # counter 0
+      - {bytes_0_6: "11 11 11 11 11 11 11", crc_byte7: "01"}   # counter 1
+      - {bytes_0_6: "11 11 11 11 11 11 12", crc_byte7: "26"}   # counter 2
+      - {bytes_0_6: "11 11 11 11 11 11 13", crc_byte7: "3B"}   # counter 3
+      - {bytes_0_6: "00 00 00 00 00 00 00", crc_byte7: "34"}   # all-zero payload
+  confirmed_spin_response:     # what the status frames showed during the spin
+    0x6B_byte3_speed: "climbed 1B, 32, 4D, 58, 67, 70 then decayed to 00 over ~1 s once command stopped"
+    0x6B_byte5: "rose 00 -> 03 during acceleration"
+    0x17B_byte2_state: "0x3F while actually running"
+    0x17B_byte3_voltage: "0xC8 (50.0 V) sagged to 0x95 (37.25 V) as the supply hit its 2.5 A limit, then rose to 0xDB (54.75 V) as the rotor slowed (regenerative braking), settled back to 0xC8"
+
+# -----------------------------------------------------------------------------
+# THE OPEN PROBLEM: arming / readiness gate
+# -----------------------------------------------------------------------------
+arming_gate:
+  summary: >
+    The compressor obeys 0x6D ONLY when it is in its 48V-ready state. It reports
+    state in 0x17B byte2. On a fresh bench power-up it comes up "12V-only" and
+    refuses to arm even though 48V is physically present, so the valid command
+    is ignored.
+  state_byte_0x17B_byte2:
+    0x40: "12V-only (no usable 48V as far as the unit is concerned). bit0 flickers -> 0x41."
+    0x44_0x45: "idle WITH 48V accepted (ready)"
+    0x43_0x44: "while a 0x6D command stream is being accepted"
+    0x3F: "actively running"
+  reproduction_status: >
+    The one confirmed spin happened after a long run of mixed bus traffic that
+    happened to leave the unit in the ready state. It has NOT been reproducible
+    from a cold bench start.
+  things_tried_that_did_NOT_arm_it:
+    - "single valid command burst from cold -> stayed 0x40"
+    - "continuous valid command stream for 3 minutes -> never left 0x40"
+    - "wake edge: 12V/pin-1 off 5 s then on, 48V held up (self-test 'ding' heard) -> 0x40"
+    - "48V rising edge: 48V off 5 s then on, 12V held -> 0x40"
+    - "48V-first cold start: 48V up first, then 12V wake -> 0x40/0x41"
+  working_hypothesis: >
+    The transition into the ready state is gated by OTHER messages the engine
+    control unit (ME) sends on this private bus — ids/contents we have not
+    observed because the bench only ever transmitted 0x6D. No power sequencing
+    or 0x6D traffic alone reaches it.
+
+# -----------------------------------------------------------------------------
+# Next step (how this gets solved)
+# -----------------------------------------------------------------------------
+next_step:
+  plan: >
+    Capture a running M256 car with Xentry activating the compressor. The log
+    will show every id the ME sends and the order, including whatever flips
+    0x17B byte2 from 0x40 into the 0x44 ready family. Then arm standalone by
+    replaying the ME's message set alongside the confirmed 0x6D command.
+  capture_point: "backprobe the compressor's 4-pin signal plug, pins 2 (CAN-L) and 3 (CAN-H). NOT the OBD port — this bus is private."
+  capture_window: "car confirmed in the bay second week of December 2026"
+  on_car_checks:
+    - "resistance across signal pins 2-3 with battery disconnected, to learn how the ME terminates this bus"
+    - "note when signal pin 1 goes live relative to ignition and engine start"
+
+open_questions:
+  - "Which payload byte(s) = enable, which = speed target, and the speed scaling"
+  - "What the high nibble of byte 6 does (was always 0x1 during the spin)"
+  - "Whether the counter may reach 0x0F (15)"
+  - "Exact meaning / scaling of 0x6B byte3 (speed) and byte5 (current/torque)"
+  - "Which ME message(s) drive the 0x40 -> 0x44 ready transition (answered by the capture)"
+
+# -----------------------------------------------------------------------------
+# Safety (48V bench)
+# -----------------------------------------------------------------------------
+safety:
+  - "Keep the 48V supply current-limited to 1-2.5 A. Never raw battery without precharge."
+  - "Polarity: red = 48V+, brown = 48V-. Reversed polarity conducts through the body diodes and pulls huge current."
+  - "Clamp the compressor down; keep inlet and outlet clear; hands away before sending any 0x6D."
+  - "Keep an e-stop / supply cutoff within reach — 0x6D can spin the rotor."
+  - "Power-down order: 48V OFF first, then 12V."
+  - "REMOVE the 120 ohm bench terminator before installing on the car."
