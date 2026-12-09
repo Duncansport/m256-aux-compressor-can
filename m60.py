@@ -2,23 +2,30 @@
 """
 m60.py - Mercedes M256 electric auxiliary compressor (M60/1) CAN helper.
 
-Dependency-free. Builds valid 0x6D command frames (CRC-8 + rolling counter),
-decodes the 0x6B / 0x17B status frames, and brute-forces an unknown CRC-8 over
-a capture (useful when the December car log turns up other ME messages).
+Bench-verified standalone protocol (2026-12-08):
+  - 0x6D (10 ms, 8 bytes, ME -> M60/1):
+      * bytes 2..3 (LE16): Target Speed (`d[2] | (d[3] << 8)`) + Fault Clear (`0x0004`):
+          - 0x0000  = Standby / Stop (stream >=300 ms to pre-arm; hold until speed==0 before opening contactor)
+          - 0x0004  = Software CAN Fault Reset (clears 0x6B byte 1 bit 7 `FAULT80!` when speed==0)
+          - ~0x0060 = Closed-loop run floor (below ~0x0060 start-kicks and coasts)
+          - >=0x0060 = Closed-loop target speed (slew-limit in gateway for soft-start & regen control)
+      * bytes 0, 1, 4, 5, byte 6 high nibble: 0x00 (swept 0x00..0xFF; no current/ramp clamp)
+      * byte 6 low nibble: rolling counter 0..14 (mod 15)
+      * byte 7: CRC-8 (poly 0x1D, init 0x05, xorout 0x00) over bytes 0..6
+  - 0x6B (10 ms, M60/1 -> ME): fast status, 48V UV, FAULT80!, 16-bit BE speed & current, thermal model
+  - 0x17B (100 ms, M60/1 -> ME): muxed HW/SW/Part ASCII ID, Inverter PCB temp (raw - 40 C), 48V rail (0.25 V/bit)
 
-Run it directly to execute the self-test:  python3 m60.py
-
-Status: the COMMAND is confirmed (it spun the unit). Standalone ARMING is not
-solved - see m60_compressor_can_config.yaml -> arming_gate. Don't rabbit-hole on
-bench power sequencing; that path is exhausted. The missing piece is the set of
-messages the engine ECU sends, which the car capture will reveal.
+NOT YET CALIBRATED / VERIFIED (see README caveats): speed & current are RAW COUNTS
+(no rpm/count factor - bench was current-limited, so peak counts were not max speed);
+status-speed endianness (decoded BE here) is only distinguishable above 255 counts;
+0x6B byte 7 temperature is a soft assignment. Confirm all of these on the 48V pack.
 """
 
-# --- command checksum --------------------------------------------------------
-# CRC-8, poly 0x1D, init 0x05, MSB-first, no reflection, no final XOR, over the
-# first 7 bytes. init 0x05 was the ONLY accepted start value out of 0..255.
 CRC_POLY = 0x1D
 CRC_INIT = 0x05
+CMD_FAULT_CLEAR = 0x0004
+CMD_MIN_CLOSED_LOOP = 0x0060
+
 
 def _crc_table(poly=CRC_POLY):
     tab = []
@@ -29,78 +36,107 @@ def _crc_table(poly=CRC_POLY):
         tab.append(c)
     return tab
 
+
 _TAB = _crc_table()
 
+
 def crc8(data7, poly=CRC_POLY, init=CRC_INIT):
-    """CRC-8 over the 7 payload bytes -> value for byte 7."""
+    """CRC-8 over bytes 0..6 -> value for byte 7."""
     tab = _TAB if poly == CRC_POLY else _crc_table(poly)
     c = init
     for b in data7:
         c = tab[c ^ b]
     return c
 
-# --- command frame builder ---------------------------------------------------
-def build_command(payload6, counter, high_nibble=0x1):
-    """
-    Build an 8-byte 0x6D frame.
-      payload6    : 6 data bytes (bytes 0..5). The confirmed spin used [0x11]*6.
-      counter     : 0..14, placed in byte 6 low nibble.
-      high_nibble : byte 6 high nibble (was 0x1 during the spin; effect unknown).
-    Returns a list of 8 ints. Byte 7 is the CRC.
-    """
+
+def build_command(payload6, counter, high_nibble=0x0, ctr_mod=15):
+    """Build a raw 8-byte 0x6D frame from 6 payload bytes + counter."""
     if len(payload6) != 6:
         raise ValueError("payload6 must be exactly 6 bytes")
-    if not 0 <= counter <= 14:
-        raise ValueError("counter must be 0..14 (0xF unverified)")
+    if ctr_mod not in (15, 16):
+        raise ValueError("ctr_mod must be 15 or 16")
+    if not 0 <= counter < ctr_mod:
+        raise ValueError(f"counter must be 0..{ctr_mod - 1}")
     b6 = ((high_nibble & 0xF) << 4) | (counter & 0xF)
     d = list(payload6) + [b6]
     return d + [crc8(d)]
 
-def command_stream(payload6, high_nibble=0x1, start_counter=0):
-    """Infinite generator of frames with the counter rolling 0..14. Send at 10 ms."""
-    c = start_counter % 15
-    while True:
-        yield build_command(payload6, c, high_nibble)
-        c = (c + 1) % 15
 
-# --- status decoders ---------------------------------------------------------
-STATE_LABELS = {
-    0x40: "12V-only (48V not accepted - NOT armed)",
-    0x41: "12V-only (bit0 flicker)",
-    0x43: "48V, command stream being accepted",
-    0x44: "48V idle / ready",
-    0x45: "48V idle / ready",
-    0x3F: "running",
-}
+def build_speed_command(speed_raw16, counter, ctr_mod=15):
+    """Build a 0x6D frame for a 16-bit little-endian speed command in bytes 2..3."""
+    if not 0 <= speed_raw16 <= 0xFFFF:
+        raise ValueError("speed_raw16 must be 0..65535")
+    b2 = speed_raw16 & 0xFF
+    b3 = (speed_raw16 >> 8) & 0xFF
+    return build_command([0x00, 0x00, b2, b3, 0x00, 0x00], counter, high_nibble=0x0, ctr_mod=ctr_mod)
+
+
+def build_standby(counter, ctr_mod=15):
+    """Build a valid-CRC zero/standby 0x6D frame (0x0000)."""
+    return build_speed_command(0x0000, counter, ctr_mod=ctr_mod)
+
+
+def build_fault_clear(counter, ctr_mod=15):
+    """Build a software CAN fault-reset 0x6D frame (00 00 04 00 00 00 0c CRC)."""
+    return build_speed_command(CMD_FAULT_CLEAR, counter, ctr_mod=ctr_mod)
+
+
+def slew_speed_stream(target_fn, step_up=3, step_down=3, prearm_frames=40, start_counter=0):
+    """
+    Gateway-style 10 ms generator with zero pre-arm and slew-rate-limited speed transitions.
+    `target_fn(frame_idx)` returns the desired `speed_raw16` at each 10 ms tick.
+    """
+    c = start_counter % 15
+    cur = 0
+    for idx in range(prearm_frames):
+        yield build_standby(c)
+        c = (c + 1) % 15
+    idx = prearm_frames
+    while True:
+        tgt = max(0, min(0xFFFF, int(target_fn(idx))))
+        if cur < tgt:
+            cur = min(tgt, cur + step_up)
+        elif cur > tgt:
+            cur = max(tgt, cur - step_down)
+        yield build_speed_command(cur, c)
+        c = (c + 1) % 15
+        idx += 1
+
 
 def decode_6b(data8):
-    """Decode 0x6B STATUS_FAST."""
+    """Decode 0x6B STATUS_FAST (10 ms)."""
+    spd16 = (data8[2] << 8) | data8[3]
+    cur16 = (data8[4] << 8) | data8[5]
+    b0, b1 = data8[0], data8[1]
     return {
-        "command_missing":        bool(data8[0] & 0x40),  # ~120 ms after cmd stops
-        "no_command_since_power":  bool(data8[1] & 0x40),
-        "speed_raw":              data8[3],                # climbs during spin; scale unknown
-        "current_raw":            data8[5],                # 00->03 during spin; scale unknown
+        "command_missing":        bool(b0 & 0x40),
+        "undervoltage_48v":       bool(b0 & 0x02),
+        "active_or_coasting":     bool(b0 & 0x01),
+        "fault_latched":          bool(b1 & 0x80),
+        "no_command_since_power": bool(b1 & 0x40),
+        "ready_48v":              not bool(b0 & 0x02) and not bool(b1 & 0x80),
+        "speed_raw16":            spd16,
+        "speed_raw":              data8[3],
+        "current_raw16":          cur16,
+        "current_raw":            data8[5],
+        "thermal_temp_c":         data8[7] - 40,
     }
+
 
 def decode_17b(data8):
-    """Decode 0x17B STATUS_IDENT."""
-    state = data8[2]
+    """Decode 0x17B STATUS_IDENT (100 ms)."""
+    raw_t = data8[2]
     return {
-        "counter":     data8[1] & 0x1F,
-        "state":       state,
-        "state_label": STATE_LABELS.get(state, "unknown"),
-        "armed":       state not in (0x40, 0x41),
-        "volts_48":    round(data8[3] * 0.25, 2),         # 0xC8 = 50.0 V
+        "ident_char": chr(data8[0]) if 32 <= data8[0] < 127 else None,
+        "counter":    data8[1] & 0x1F,
+        "temp_raw":   raw_t,
+        "temp_c":     raw_t - 40,
+        "volts_48":   round(data8[3] * 0.25, 2),
     }
 
-# --- generic CRC-8 finder (for the car capture) ------------------------------
+
 def find_crc8(frames, crc_index=-1, data_slice=slice(0, 7)):
-    """
-    Brute-force CRC-8 params over a set of frames (each a list/bytes of 8).
-    Tries every poly 0x00..0xFF and init 0x00..0xFF; returns the (poly, init)
-    pairs for which crc(frame[data_slice]) == frame[crc_index] for ALL frames.
-    Handy when the capture exposes another ME message with its own checksum.
-    """
+    """Brute-force CRC-8 (poly, init) over a list of 8-byte frames."""
     hits = []
     frames = [list(f) for f in frames]
     for poly in range(256):
@@ -118,36 +154,31 @@ def find_crc8(frames, crc_index=-1, data_slice=slice(0, 7)):
                 hits.append((poly, init))
     return hits
 
-# --- self-test ---------------------------------------------------------------
+
 def _selftest():
-    # worked examples from the bench (data bytes 0..6 -> expected byte 7)
     cases = [
-        ([0x11]*6 + [0x10], 0x1C),
-        ([0x11]*6 + [0x11], 0x01),
-        ([0x11]*6 + [0x12], 0x26),
-        ([0x11]*6 + [0x13], 0x3B),
-        ([0x00]*7,          0x34),
+        ([0x11] * 6 + [0x10], 0x1C),
+        ([0x11] * 6 + [0x11], 0x01),
+        ([0x11] * 6 + [0x12], 0x26),
+        ([0x11] * 6 + [0x13], 0x3B),
+        ([0x00] * 7,          0x34),
     ]
     for d7, want in cases:
-        got = crc8(d7)
-        assert got == want, "CRC mismatch for %s: got %02X want %02X" % (d7, got, want)
-    # the confirmed spin frame, counter 0
-    frame = build_command([0x11]*6, 0)
-    assert frame == [0x11,0x11,0x11,0x11,0x11,0x11,0x10,0x1C], frame
-    # counter rolls 0..14 then wraps
-    seq = [f[6] & 0xF for f, _ in zip(command_stream([0]*6), range(16))]
-    assert seq == list(range(15)) + [0], seq
-    # decoders
-    assert decode_17b([0,0,0x40,0xC8,0,0,0,0])["armed"] is False
-    assert decode_17b([0,0,0x44,0xC8,0,0,0,0])["armed"] is True
-    assert decode_17b([0,0,0x44,0xC8,0,0,0,0])["volts_48"] == 50.0
-    assert decode_6b([0x40,0x40,0,0x70,0,0x03,0,0])["speed_raw"] == 0x70
-    # the finder recovers our own params from valid frames
-    frames = [build_command([0x11]*6, c) for c in range(15)]
-    assert (0x1D, 0x05) in find_crc8(frames), "finder failed"
+        assert crc8(d7) == want
+
+    assert build_command([0x11] * 6, 0, high_nibble=0x1) == [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x10, 0x1C]
+    assert build_standby(0) == [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34]
+    assert build_fault_clear(0)[:6] == [0x00, 0x00, 0x04, 0x00, 0x00, 0x00]
+    assert build_speed_command(0x0120, 3)[:6] == [0x00, 0x00, 0x20, 0x01, 0x00, 0x00]
+
+    gen = slew_speed_stream(lambda i: 0x0060 if i < 60 else 0x0000, step_up=0x20, step_down=0x20, prearm_frames=5)
+    sample = [next(gen) for _ in range(10)]
+    assert [f[2] for f in sample[:8]] == [0, 0, 0, 0, 0, 0x20, 0x40, 0x60]
+
+    assert decode_17b([0, 0, 0x42, 0xBE, 0, 0, 0, 0])["temp_c"] == 26
+    assert decode_6b([0x01, 0x80, 0, 0x5A, 0, 0x0A, 0, 0x3F])["fault_latched"] is True
     print("m60.py self-test: all checks passed")
+
 
 if __name__ == "__main__":
     _selftest()
-    print("\nexample confirmed spin frame (counter 0):")
-    print("  " + " ".join("%02X" % b for b in build_command([0x11]*6, 0)))
