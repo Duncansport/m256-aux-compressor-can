@@ -15,18 +15,29 @@ Bench-verified standalone control kit for the **Mercedes M256 48V BorgWarner eBo
    - **Gateway strategy:** Implement soft-start and gentle decel by slew-limiting `bytes 2..3` LE in the Teensy gateway (`+3/-3 counts per 10 ms`).
 
 ## Files
-- `firmware/m60_crack.ino` — Teensy 4.1 control firmware: arming, software fault-reset (byte 2 bit 2), byte/nibble knockout, and an interactive armed `run` console for live throttle (`go`, `run` → `all B0..B6`). A `sweep16` curve-mapper and a control dashboard are coming in the next update.
+- `firmware/m60_crack.ino` — Teensy 4.1 control firmware (v2): arming, software fault-reset (`fclear` / `c`), auto-FAULT80 recovery, slew-ramped throttle (`run` → `spd <hex16>`), a `sweep16` battery curve-mapper, and an adjustable overvoltage guard (`ovtrip`).
+- `m60_cockpit.py` — Local web dashboard (stdlib only; `pip install pyserial` for hardware mode). Live gauges + 30 s chart, deadman pedal / cruise slider / bench pulse, slew control, spacebar e-stop, 1-click FAULT80 reset, CSV recording. `--sim` runs with no hardware.
+- `Start_M60_Cockpit.bat` / `Start_M60_Simulator.bat` — Windows launchers (hardware / offline sim).
 - `firmware/m60_probe.ino`, `firmware/m60_logger.ino` — original discovery tool and listen-only CAN→SD logger (for capturing a car).
 - `m60_compressor_can_config.yaml` — Complete protocol & operational spec.
 - `m60.py` — Dependency-free Python library (`build_speed_command`, `build_fault_clear`, `slew_speed_stream`, `decode_6b`, `decode_17b`).
 - `m60.dbc` — SavvyCAN / Vector CAN database.
 
+## Live Control Dashboard
+`m60_cockpit.py` serves a browser cockpit at `http://127.0.0.1:8060` (localhost-only) that bridges to the Teensy over USB serial:
+- **Modes:** deadman pedal (hold to boost, auto-zeros on release), cruise slider (latched target), and timed bench pulse.
+- **Safety:** spacebar e-stop, a 1.5 s UI-heartbeat watchdog and ~0.4 s deadman watchdog that both force `0x0000`, an arming gate on the 48V window, and the Teensy-side overvoltage guard.
+- **Telemetry:** live speed / 48V / current / temp readouts, a 30 s chart, and 1-click CSV logging to `captures/`.
+
+Hardware: `python m60_cockpit.py --serial auto` (or `Start_M60_Cockpit.bat`). No hardware: add `--sim` (or `Start_M60_Simulator.bat`). The RPM gauge uses an **uncalibrated** rpm/count estimate (see caveats).
+
 ## Next Step on 48V Battery Pack
-1. Connect via precharged contactor + fuse (remove bench 1-quadrant PSU limit so pack sinks regen).
-2. Open the Serial Monitor at `115200` and run (commands in the published `m60_crack.ino`):
-   - `go 1500 00 00 80 00 00 00 00` then `go 1500 00 00 C0 00 00 00 00` — pre-armed speed steps with a clean ramp-down; read `peakSpd16` / `cur` / `Vmax` in each summary.
-   - `run` → `all 00 00 80 00 00 00 00` → `all 00 00 C0 00 00 00 00` → `z` → `q` — interactive armed throttle.
-   - **Safety:** always ramp to `z` / `q` and confirm `spd16 = 0x0` before opening the 48V contactor.
+1. Connect via precharged contactor + fuse (remove the bench 1-quadrant PSU limit so the pack can sink regen).
+2. Raise the overvoltage guard for the pack's resting voltage (`ovtrip 55.0`, or the cockpit's `--ov-trip`), then drive it from the dashboard or the Serial Monitor at `115200`:
+   - `sweep16 60 140 10 1500` — slew-ramped steady-state map across `0x0060..0x0140` with auto-FAULT80 recovery; reads `peakSpd16` / `cur` / `Vmax` per step.
+   - `run` → `spd 0080` → `spd 00C0` → `spd 0` → `q` — interactive slew-limited throttle.
+   - Or just launch `Start_M60_Cockpit.bat` and drive from the browser.
+   - **Safety:** always command `spd 0` / `q` (or the spacebar e-stop) and confirm `spd16 = 0x0` before opening the 48V contactor.
    - RPM is still **raw counts** — calibrate rpm/count with a tach or optical strobe on the pack.
 
 ## Not yet bench-verified (treat as estimates, confirm on the 48V pack)
